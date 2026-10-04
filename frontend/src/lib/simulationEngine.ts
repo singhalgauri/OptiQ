@@ -1,80 +1,102 @@
 /**
  * SimulationEngine — manages EV car agents on the road graph.
- * Runs in the browser and is ready to be replaced/extended by Python agent logic via WebSocket.
+ * Supports 4 route directions:
+ * - A_to_B: West → East (top lane, straight)
+ * - B_to_A: East → West (bottom lane, straight)
+ * - N_to_S: North → South (middle cross-road, straight)
+ * - S_to_N: South → North (middle cross-road, straight)
  */
 
 import {
-  ROAD_NODES,
   ROUTE_A_TO_B,
   ROUTE_B_TO_A,
+  ROUTE_N_TO_S,
+  ROUTE_S_TO_N,
+  ROUTE_A_TO_B_CHARGE,
+  ROUTE_B_TO_A_CHARGE,
   nodeMap,
   type RoadNode,
+  ROAD_NODES,
 } from "./roadGraph";
 
-export type CarStatus = "en_route" | "waiting" | "charging" | "completed";
-export type CarDirection = "A_to_B" | "B_to_A";
+export type CarStatus = "en_route" | "charging" | "completed";
+export type CarDirection = "A_to_B" | "B_to_A" | "N_to_S" | "S_to_N";
 
 export interface SimCar {
   id: string;
   direction: CarDirection;
-  /** Ordered list of node IDs to traverse */
   route: string[];
-  /** Index into `route` of the current segment start */
   segmentIndex: number;
-  /** Progress along the current segment (0 → 1) */
   segmentProgress: number;
-  /** Current pixel position */
   x: number;
   y: number;
-  /** Rotation in radians (0 = right, CCW positive) */
+  /** Rotation in radians (atan2(dy, dx)) */
   rotation: number;
-  /** Speed in pixels per millisecond */
-  speedPxMs: number;
   status: CarStatus;
-  /** 0–1 battery level */
   batteryLevel: number;
-  /** Urgency score from the agent formula */
   urgencyScore: number;
-  /** Color accent for rendering */
   color: string;
-  /** Whether the car is stopped at a tollbooth */
-  tollStopMs: number;
-  /** ms remaining at toll */
-  tollRemainingMs: number;
-  /** Whether car should charge at a charger */
   willCharge: boolean;
-  /** ms remaining charging */
   chargeRemainingMs: number;
 }
 
 const CAR_COLORS = [
-  "#38bdf8", // sky blue
-  "#a78bfa", // violet
+  "#38bdf8", // electric sky
+  "#a78bfa", // purple
   "#34d399", // emerald
-  "#fb923c", // orange
-  "#f472b6", // pink
-  "#facc15", // yellow
-  "#60a5fa", // blue
-  "#4ade80", // green
+  "#fb923c", // amber
+  "#f472b6", // rose
+  "#facc15", // gold
+  "#60a5fa", // sapphire
+  "#4ade80", // neon green
 ];
 
 let carCounter = 0;
 
-/** Speed categories in px/ms */
-const HIGHWAY_SPEED = 0.10; // ~100km/h equivalent
-const LOCAL_SPEED   = 0.05;
-const INTERNAL_SPEED= 0.035;
-const TOLL_SPEED    = 0.025;
+// Speeds in px/ms
+const HIGHWAY_SPEED  = 0.14;
+const LOCAL_SPEED    = 0.08;
+const INTERNAL_SPEED = 0.04;
+
+function getSpeed(fromId: string, toId: string): number {
+  if (fromId.includes("charger") || toId.includes("charger")) return INTERNAL_SPEED;
+  if (fromId.includes("spawn")   || toId.includes("exit"))    return LOCAL_SPEED;
+  return HIGHWAY_SPEED;
+}
+
+/** Initial rotation so car faces correctly on spawn */
+function initialRotation(dir: CarDirection): number {
+  switch (dir) {
+    case "A_to_B": return 0;           // facing right
+    case "B_to_A": return Math.PI;     // facing left
+    case "N_to_S": return Math.PI / 2; // facing down
+    case "S_to_N": return -Math.PI / 2;// facing up
+  }
+}
 
 export function createCar(direction: CarDirection): SimCar {
   const id = `car_${++carCounter}`;
-  const route = direction === "A_to_B" ? [...ROUTE_A_TO_B] : [...ROUTE_B_TO_A];
-  const startNode = nodeMap.get(route[0])!;
-  const battery = 0.15 + Math.random() * 0.5; // 15–65%
-  const reputation = 0.5 + Math.random() * 1.0;
+  const willCharge = (direction === "A_to_B" || direction === "B_to_A") && Math.random() < 0.35;
+
+  let route: string[];
+  if (direction === "A_to_B") {
+    route = willCharge ? [...ROUTE_A_TO_B_CHARGE] : [...ROUTE_A_TO_B];
+  } else if (direction === "B_to_A") {
+    route = willCharge ? [...ROUTE_B_TO_A_CHARGE] : [...ROUTE_B_TO_A];
+  } else if (direction === "N_to_S") {
+    route = [...ROUTE_N_TO_S];
+  } else {
+    route = [...ROUTE_S_TO_N];
+  }
+
+  const startNode = nodeMap.get(route[0]);
+  const startX = startNode ? startNode.x : 0;
+  const startY = startNode ? startNode.y : 0;
+
+  const battery = willCharge ? (0.15 + Math.random() * 0.25) : (0.50 + Math.random() * 0.45);
+  const reputation = 0.5 + Math.random();
   const distance = 5 + Math.random() * 20;
-  const urgency =
-    0.5 * (1 - battery) + 0.3 * (1 / distance) + 0.2 * reputation;
+  const urgency = 0.5 * (1 - battery) + 0.3 * (1 / distance) + 0.2 * reputation;
 
   return {
     id,
@@ -82,52 +104,27 @@ export function createCar(direction: CarDirection): SimCar {
     route,
     segmentIndex: 0,
     segmentProgress: 0,
-    x: startNode.x,
-    y: startNode.y,
-    rotation: direction === "A_to_B" ? 0 : Math.PI,
-    speedPxMs: LOCAL_SPEED,
+    x: startX,
+    y: startY,
+    rotation: initialRotation(direction),
     status: "en_route",
     batteryLevel: battery,
     urgencyScore: urgency,
     color: CAR_COLORS[carCounter % CAR_COLORS.length],
-    willCharge: Math.random() < 0.5,
-    tollStopMs: 600 + Math.random() * 800, // 0.6–1.4s toll stop
-    tollRemainingMs: 0,
+    willCharge,
     chargeRemainingMs: 0,
   };
 }
 
-/** Get the appropriate speed for a segment */
-function getSegmentSpeed(fromId: string, toId: string): number {
-  const isToll = fromId.includes("tollbooth") || toId.includes("tollbooth");
-  const isInternal = fromId.includes("charger") || toId.includes("charger") ||
-                     fromId.includes("spawn") || toId.includes("spawn");
-  const isHighway = fromId.includes("road_wp") || toId.includes("road_wp");
-  if (isToll) return TOLL_SPEED;
-  if (isInternal) return INTERNAL_SPEED;
-  if (isHighway) return HIGHWAY_SPEED;
-  return LOCAL_SPEED;
-}
-
-/**
- * Update all cars by `dt` milliseconds.
- * Returns the updated array (mutates in place for performance).
- */
 export function tickCars(cars: SimCar[], dt: number): SimCar[] {
   for (const car of cars) {
     if (car.status === "completed") continue;
 
-    // Toll stop
-    if (car.tollRemainingMs > 0) {
-      car.tollRemainingMs = Math.max(0, car.tollRemainingMs - dt);
-      continue;
-    }
-
-    // Charging stop
+    // Charging pause
     if (car.chargeRemainingMs > 0) {
       car.status = "charging";
       car.chargeRemainingMs = Math.max(0, car.chargeRemainingMs - dt);
-      car.batteryLevel = Math.min(1, car.batteryLevel + 0.0001 * dt);
+      car.batteryLevel = Math.min(1, car.batteryLevel + 0.00015 * dt);
       if (car.chargeRemainingMs <= 0) {
         car.status = "en_route";
       }
@@ -136,14 +133,22 @@ export function tickCars(cars: SimCar[], dt: number): SimCar[] {
 
     const fromId = car.route[car.segmentIndex];
     const toId   = car.route[car.segmentIndex + 1];
-    if (!toId) { car.status = "completed"; continue; }
+    if (!toId) {
+      car.status = "completed";
+      continue;
+    }
 
-    const fromNode = nodeMap.get(fromId)!;
-    const toNode   = nodeMap.get(toId)!;
+    const fromNode = nodeMap.get(fromId);
+    const toNode   = nodeMap.get(toId);
 
-    const speed = getSegmentSpeed(fromId, toId);
-    const segDx = toNode.x - fromNode.x;
-    const segDy = toNode.y - fromNode.y;
+    if (!fromNode || !toNode) {
+      car.status = "completed";
+      continue;
+    }
+
+    const speed  = getSpeed(fromId, toId);
+    const segDx  = toNode.x - fromNode.x;
+    const segDy  = toNode.y - fromNode.y;
     const segLen = Math.sqrt(segDx * segDx + segDy * segDy);
 
     if (segLen < 0.1) {
@@ -161,10 +166,9 @@ export function tickCars(cars: SimCar[], dt: number): SimCar[] {
       car.x = toNode.x;
       car.y = toNode.y;
 
-      // No special stop at cross-road — cars pass through smoothly
-      // Check for charger arrival (only if willCharge and charger node)
+      // Charge if arrived at a charging bay
       if (car.willCharge && toId.includes("charger")) {
-        car.chargeRemainingMs = 2000 + Math.random() * 3000;
+        car.chargeRemainingMs = 2500 + Math.random() * 2000;
         car.status = "charging";
       }
     } else {
@@ -172,6 +176,7 @@ export function tickCars(cars: SimCar[], dt: number): SimCar[] {
       car.y = fromNode.y + segDy * car.segmentProgress;
     }
   }
+
   return cars.filter((c) => c.status !== "completed");
 }
 

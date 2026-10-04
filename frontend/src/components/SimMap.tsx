@@ -6,180 +6,233 @@ import {
   CANVAS_HEIGHT,
   ROAD_NODES,
   ROAD_EDGES,
+  INT_A_X,
+  INT_B_X,
+  HWY_Y,
+  LANE_TOP,
+  LANE_BOT,
+  DIV_X,
+  LANE_DIV_SB,
+  LANE_DIV_NB,
 } from "@/lib/roadGraph";
-import { SimCar, createCar, tickCars } from "@/lib/simulationEngine";
+import { SimCar, createCar, tickCars, CarDirection } from "@/lib/simulationEngine";
 
 // ── Simulation constants ───────────────────────────────────────────────────────
-const SPAWN_INTERVAL_MS = 2000;
-const MAX_CARS = 14;
-const CAR_W = 20;
-const CAR_H = 36;
+const SPAWN_INTERVAL_MS = 1800;
+const MAX_CARS = 16;
+const CAR_DRAW_SIZE = 44; // car_sprite.png is 500x500, car inside is ~21x42px rendered
 
 // ── Layout constants ───────────────────────────────────────────────────────────
-// Main east-west highway corridor
-const HWY_Y      = 350;   // centre-line of the 2-lane highway
-const LANE_HALF  = 28;    // half-width of one lane  (top lane: HWY_Y - LANE_HALF, bottom: HWY_Y + LANE_HALF)
-const ROAD_W     = 60;    // total half-width of the road (each direction)
+const ROAD_W = 56; // Half-width of 2-lane road (total 112px wide)
 
-// Left 4-way intersection centre
-const INT_A_X = 300;
-const INT_A_Y = HWY_Y;
-
-// Right 4-way intersection centre
-const INT_B_X = 1100;
-const INT_B_Y = HWY_Y;
-
-// Vertical divider road (centre)
-const DIV_X   = 700;
-
-// Arm widths for intersections / divider
-const ARM_W   = 60;   // width of each arm (matches highway)
-const ARM_LEN = 200;  // how far north/south the arms extend
-
-// EV charger bays (north of each intersection)
+// EV charger bays
+// Station A: North of Intersection A
 const CHARGER_A = [
-  { x: INT_A_X - 60, y: INT_A_Y - ARM_LEN - 60 },
-  { x: INT_A_X,      y: INT_A_Y - ARM_LEN - 60 },
-  { x: INT_A_X + 60, y: INT_A_Y - ARM_LEN - 60 },
+  { x: 250, y: 120, label: "Bay A1" },
+  { x: 300, y: 120, label: "Bay A2" },
+  { x: 350, y: 120, label: "Bay A3" },
 ];
+
+// Station B: South of Intersection B (flipped to South side)
 const CHARGER_B = [
-  { x: INT_B_X - 60, y: INT_B_Y - ARM_LEN - 60 },
-  { x: INT_B_X,      y: INT_B_Y - ARM_LEN - 60 },
-  { x: INT_B_X + 60, y: INT_B_Y - ARM_LEN - 60 },
+  { x: 1050, y: 580, label: "Bay B1" },
+  { x: 1100, y: 580, label: "Bay B2" },
+  { x: 1150, y: 580, label: "Bay B3" },
 ];
 
-// ── Helpers ───────────────────────────────────────────────────────────────────
+// ── Drawing primitives ─────────────────────────────────────────────────────────
 
-function asphalt(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r = 0) {
+function asphalt(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r = 0
+) {
   const g = ctx.createLinearGradient(x, y, x, y + h);
-  g.addColorStop(0, "#404040");
-  g.addColorStop(0.5, "#2e2e2e");
-  g.addColorStop(1, "#404040");
+  g.addColorStop(0, "#3a3a3a");
+  g.addColorStop(0.5, "#272727");
+  g.addColorStop(1, "#3a3a3a");
   ctx.fillStyle = g;
   if (r) {
-    ctx.beginPath(); ctx.roundRect(x, y, w, h, r); ctx.fill();
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, r);
+    ctx.fill();
   } else {
     ctx.fillRect(x, y, w, h);
   }
 }
 
-function kerbStripe(ctx: CanvasRenderingContext2D, x1: number, y1: number, x2: number, y2: number) {
-  ctx.strokeStyle = "#e8c840";
+function kerbStripe(
+  ctx: CanvasRenderingContext2D,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number
+) {
+  ctx.strokeStyle = "#eab308";
   ctx.lineWidth = 3;
-  ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(x2, y2);
+  ctx.stroke();
 }
 
-function dashedCentreLine(ctx: CanvasRenderingContext2D, x1: number, y1: number, x2: number, y2: number) {
+function dashedCentreLine(
+  ctx: CanvasRenderingContext2D,
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number
+) {
   ctx.save();
-  ctx.strokeStyle = "rgba(255,255,255,0.55)";
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.65)";
   ctx.lineWidth = 2.5;
-  ctx.setLineDash([22, 14]);
-  ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+  ctx.setLineDash([20, 14]);
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(x2, y2);
+  ctx.stroke();
   ctx.setLineDash([]);
   ctx.restore();
 }
 
-// ── Scene draw functions ───────────────────────────────────────────────────────
+// ── Scene rendering ───────────────────────────────────────────────────────────
 
 function drawTerrain(ctx: CanvasRenderingContext2D) {
+  // Rich lush grass gradient
   const g = ctx.createLinearGradient(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
-  g.addColorStop(0,   "#2a6b1a");
-  g.addColorStop(0.5, "#357520");
-  g.addColorStop(1,   "#2a6b1a");
+  g.addColorStop(0, "#194a1d");
+  g.addColorStop(0.5, "#235824");
+  g.addColorStop(1, "#194a1d");
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
-  // texture
-  ctx.fillStyle = "rgba(0,0,0,0.03)";
-  for (let i = 0; i < 500; i++) {
+
+  // Subtle landscape noise texture
+  ctx.fillStyle = "rgba(0, 0, 0, 0.04)";
+  for (let i = 0; i < 600; i++) {
     ctx.beginPath();
-    ctx.arc((i * 131.7) % CANVAS_WIDTH, (i * 79.3) % CANVAS_HEIGHT, 1.2, 0, Math.PI * 2);
+    ctx.arc(
+      (i * 137.5) % CANVAS_WIDTH,
+      (i * 83.1) % CANVAS_HEIGHT,
+      1.4,
+      0,
+      Math.PI * 2
+    );
+    ctx.fill();
+  }
+
+  // Decorative trees/hedges along perimeter
+  const trees = [
+    [100, 80], [180, 60], [450, 70], [550, 90], [800, 60], [920, 80], [1250, 60], [1320, 90],
+    [80, 620], [160, 640], [440, 630], [580, 610], [820, 640], [950, 620], [1260, 630], [1340, 610],
+  ];
+  for (const [tx, ty] of trees) {
+    ctx.fillStyle = "rgba(0,0,0,0.25)";
+    ctx.beginPath();
+    ctx.ellipse(tx + 4, ty + 6, 16, 12, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    const tg = ctx.createRadialGradient(tx - 3, ty - 3, 2, tx, ty, 18);
+    tg.addColorStop(0, "#4ade80");
+    tg.addColorStop(0.7, "#166534");
+    tg.addColorStop(1, "#14532d");
+    ctx.fillStyle = tg;
+    ctx.beginPath();
+    ctx.arc(tx, ty, 16, 0, Math.PI * 2);
     ctx.fill();
   }
 }
 
 function drawMainHighway(ctx: CanvasRenderingContext2D) {
-  const roadTop    = HWY_Y - ROAD_W;
+  const roadTop = HWY_Y - ROAD_W;
   const roadBottom = HWY_Y + ROAD_W;
-  const roadH      = roadBottom - roadTop;
+  const roadH = roadBottom - roadTop;
 
-  // Shadow
-  ctx.fillStyle = "rgba(0,0,0,0.28)";
-  ctx.fillRect(INT_A_X, roadTop + 5, INT_B_X - INT_A_X, roadH + 4);
+  // Road drop shadow
+  ctx.fillStyle = "rgba(0, 0, 0, 0.35)";
+  ctx.fillRect(0, roadTop + 5, CANVAS_WIDTH, roadH + 6);
 
-  // Asphalt
-  asphalt(ctx, INT_A_X, roadTop, INT_B_X - INT_A_X, roadH);
+  // Highway Asphalt (stretches across entire canvas)
+  asphalt(ctx, 0, roadTop, CANVAS_WIDTH, roadH);
 
   // Kerb lines
-  kerbStripe(ctx, INT_A_X, roadTop + 2,  INT_B_X, roadTop + 2);
-  kerbStripe(ctx, INT_A_X, roadBottom - 2, INT_B_X, roadBottom - 2);
+  kerbStripe(ctx, 0, roadTop + 2, CANVAS_WIDTH, roadTop + 2);
+  kerbStripe(ctx, 0, roadBottom - 2, CANVAS_WIDTH, roadBottom - 2);
 
-  // Centre dashed line
-  dashedCentreLine(ctx, INT_A_X, HWY_Y, INT_B_X, HWY_Y);
+  // Centre dashed divider line (y = 350)
+  dashedCentreLine(ctx, 0, HWY_Y, CANVAS_WIDTH, HWY_Y);
 
-  // Direction arrows on each lane
-  ctx.fillStyle = "rgba(255,255,255,0.12)";
-  ctx.font = "bold 15px sans-serif";
+  // Lane Direction Arrows
+  ctx.fillStyle = "rgba(255, 255, 255, 0.15)";
+  ctx.font = "bold 15px monospace";
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  for (let ax = INT_A_X + 100; ax < INT_B_X - 80; ax += 140) {
-    // Top lane → A to B
-    ctx.save(); ctx.translate(ax, HWY_Y - LANE_HALF);
-    ctx.fillText("→", 0, 0); ctx.restore();
-    // Bottom lane → B to A
-    ctx.save(); ctx.translate(ax, HWY_Y + LANE_HALF);
-    ctx.scale(-1, 1); ctx.fillText("→", 0, 0); ctx.restore();
+
+  for (let ax = 120; ax < CANVAS_WIDTH; ax += 180) {
+    // Skip inside intersections to keep them clean
+    if (Math.abs(ax - INT_A_X) < 70 || Math.abs(ax - INT_B_X) < 70 || Math.abs(ax - DIV_X) < 70) {
+      continue;
+    }
+    // Top lane (Eastbound →)
+    ctx.fillText("──►", ax, LANE_TOP);
+    // Bottom lane (Westbound ◄──)
+    ctx.fillText("◄──", ax, LANE_BOT);
   }
 }
 
-function drawVerticalDivider(ctx: CanvasRenderingContext2D) {
-  const roadTop    = HWY_Y - ROAD_W;
-  const roadBottom = HWY_Y + ROAD_W;
+function drawVerticalCrossRoad(ctx: CanvasRenderingContext2D) {
+  const armLeft = DIV_X - ROAD_W;
+  const armW = ROAD_W * 2;
 
-  // North arm (upward from highway)
-  const northArmTop    = roadTop - ARM_LEN;
-  const northArmBottom = roadTop;
-  // South arm (downward from highway)
-  const southArmTop    = roadBottom;
-  const southArmBottom = roadBottom + ARM_LEN;
+  // Vertical road drop shadow
+  ctx.fillStyle = "rgba(0, 0, 0, 0.28)";
+  ctx.fillRect(armLeft + 5, 0, armW + 6, CANVAS_HEIGHT);
 
-  const armLeft  = DIV_X - ARM_W / 2;
+  // Vertical asphalt
+  asphalt(ctx, armLeft, 0, armW, CANVAS_HEIGHT);
 
-  // Shadows
-  ctx.fillStyle = "rgba(0,0,0,0.22)";
-  ctx.fillRect(armLeft + 4, northArmTop, ARM_W, northArmBottom - northArmTop);
-  ctx.fillRect(armLeft + 4, southArmTop, ARM_W, southArmBottom - southArmTop);
+  // Kerb stripes
+  kerbStripe(ctx, armLeft + 2, 0, armLeft + 2, CANVAS_HEIGHT);
+  kerbStripe(ctx, armLeft + armW - 2, 0, armLeft + armW - 2, CANVAS_HEIGHT);
 
-  // North arm asphalt
-  asphalt(ctx, armLeft, northArmTop, ARM_W, northArmBottom - northArmTop);
-  // South arm asphalt
-  asphalt(ctx, armLeft, southArmTop, ARM_W, southArmBottom - southArmTop);
+  // Centre dashed line
+  dashedCentreLine(ctx, DIV_X, 0, DIV_X, CANVAS_HEIGHT);
 
-  // Intersection box (cover the highway segment)
-  asphalt(ctx, armLeft, roadTop, ARM_W, roadBottom - roadTop);
+  // Lane direction indicators on vertical cross road
+  ctx.fillStyle = "rgba(255, 255, 255, 0.14)";
+  ctx.font = "bold 14px monospace";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
 
-  // Kerb lines on arms
-  kerbStripe(ctx, armLeft + 2, northArmTop, armLeft + 2, northArmBottom);
-  kerbStripe(ctx, armLeft + ARM_W - 2, northArmTop, armLeft + ARM_W - 2, northArmBottom);
-  kerbStripe(ctx, armLeft + 2, southArmTop, armLeft + 2, southArmBottom);
-  kerbStripe(ctx, armLeft + ARM_W - 2, southArmTop, armLeft + ARM_W - 2, southArmBottom);
+  for (let ay = 80; ay < CANVAS_HEIGHT; ay += 160) {
+    if (Math.abs(ay - HWY_Y) < 70) continue;
+    // Southbound lane (x = 685)
+    ctx.fillText("▼", LANE_DIV_SB, ay);
+    // Northbound lane (x = 715)
+    ctx.fillText("▲", LANE_DIV_NB, ay);
+  }
 
-  // Centre dashed lines on arms
-  dashedCentreLine(ctx, DIV_X, northArmTop, DIV_X, northArmBottom);
-  dashedCentreLine(ctx, DIV_X, southArmTop, DIV_X, southArmBottom);
+  // Cross-road intersection box marking
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.15)";
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(armLeft, HWY_Y - ROAD_W, armW, ROAD_W * 2);
 
-  // Intersection box cross-lines
-  ctx.strokeStyle = "rgba(255,255,255,0.08)";
-  ctx.lineWidth = 1;
+  // Center badge
+  ctx.fillStyle = "rgba(15, 23, 42, 0.85)";
   ctx.beginPath();
-  ctx.moveTo(armLeft, HWY_Y); ctx.lineTo(armLeft + ARM_W, HWY_Y);
+  ctx.roundRect(DIV_X - 44, HWY_Y - 14, 88, 28, 6);
+  ctx.fill();
+  ctx.strokeStyle = "rgba(56, 189, 248, 0.4)";
+  ctx.lineWidth = 1;
   ctx.stroke();
 
-  // Label
-  ctx.fillStyle = "rgba(255,255,255,0.4)";
-  ctx.font = "bold 9px monospace";
+  ctx.fillStyle = "#38bdf8";
+  ctx.font = "bold 10px monospace";
   ctx.textAlign = "center";
-  ctx.textBaseline = "top";
-  ctx.fillText("CROSS", DIV_X, southArmBottom + 6);
+  ctx.textBaseline = "middle";
+  ctx.fillText("CROSS-ROAD", DIV_X, HWY_Y);
 }
 
 function drawFourWayIntersection(
@@ -188,139 +241,187 @@ function drawFourWayIntersection(
   cy: number,
   label: string,
   accent: string,
-  tick: number
+  tick: number,
+  chargerSide: "north" | "south"
 ) {
-  const hw   = ROAD_W;       // half-width of road (same as highway)
-  const armL = ARM_LEN;
+  const hw = ROAD_W; // 56px half-width
+  const armL = 190;
 
-  // ── Road arms ────────────────────────────────────────────────────
-  // East / West arms (connect to or from highway)
-  const eastEnd = cx + armL;
-  const westEnd = cx - armL;
+  // North arm asphalt
+  asphalt(ctx, cx - hw, cy - hw - armL, hw * 2, armL);
+  // South arm asphalt
+  asphalt(ctx, cx - hw, cy + hw, hw * 2, armL);
 
-  // West arm shadow + road
-  ctx.fillStyle = "rgba(0,0,0,0.22)";
-  ctx.fillRect(westEnd, cy - hw + 4, armL, hw * 2);
-  asphalt(ctx, westEnd, cy - hw, armL, hw * 2);
+  // North arm kerbs
+  kerbStripe(ctx, cx - hw + 2, cy - hw - armL, cx - hw + 2, cy - hw);
+  kerbStripe(ctx, cx + hw - 2, cy - hw - armL, cx + hw - 2, cy - hw);
+  dashedCentreLine(ctx, cx, cy - hw - armL, cx, cy - hw);
 
-  // East arm shadow + road
-  ctx.fillStyle = "rgba(0,0,0,0.22)";
-  ctx.fillRect(cx, cy - hw + 4, armL, hw * 2);
-  asphalt(ctx, cx, cy - hw, armL, hw * 2);
-
-  // North arm
-  ctx.fillStyle = "rgba(0,0,0,0.22)";
-  ctx.fillRect(cx - hw / 2 + 4, cy - hw - armL, hw, armL);
-  asphalt(ctx, cx - hw / 2, cy - hw, hw, armL);
-
-  // South arm
-  ctx.fillStyle = "rgba(0,0,0,0.22)";
-  ctx.fillRect(cx - hw / 2 + 4, cy + hw + 4, hw, armL);
-  asphalt(ctx, cx - hw / 2, cy + hw, hw, armL);
-
-  // ── Intersection box ─────────────────────────────────────────────
-  asphalt(ctx, cx - hw, cy - hw, hw * 2, hw * 2);
-
-  // Crosswalk markings
-  ctx.fillStyle = "rgba(255,255,255,0.15)";
-  for (let i = 0; i < 4; i++) {
-    ctx.fillRect(cx - hw + 4, cy - hw + i * 18 + 8, 14, 10);           // west
-    ctx.fillRect(cx + hw - 18, cy - hw + i * 18 + 8, 14, 10);          // east
-    ctx.fillRect(cx - hw + i * 18 + 8, cy - hw + 4, 10, 14);           // north
-    ctx.fillRect(cx - hw + i * 18 + 8, cy + hw - 18, 10, 14);          // south
-  }
-
-  // Kerb outlines
-  kerbStripe(ctx, westEnd, cy - hw + 2, cx - hw, cy - hw + 2);
-  kerbStripe(ctx, westEnd, cy + hw - 2, cx - hw, cy + hw - 2);
-  kerbStripe(ctx, cx + hw, cy - hw + 2, eastEnd, cy - hw + 2);
-  kerbStripe(ctx, cx + hw, cy + hw - 2, eastEnd, cy + hw - 2);
-
-  // Centre dashes on arms
-  dashedCentreLine(ctx, westEnd, cy, cx - hw, cy);
-  dashedCentreLine(ctx, cx + hw, cy, eastEnd, cy);
-  dashedCentreLine(ctx, cx, cy - hw, cx, cy - hw - armL);
+  // South arm kerbs
+  kerbStripe(ctx, cx - hw + 2, cy + hw, cx - hw + 2, cy + hw + armL);
+  kerbStripe(ctx, cx + hw - 2, cy + hw, cx + hw - 2, cy + hw + armL);
   dashedCentreLine(ctx, cx, cy + hw, cx, cy + hw + armL);
 
-  // ── Traffic signals (simple coloured circles) ─────────────────────
-  const sigPulse = 0.5 + 0.5 * Math.sin(tick * 0.002);
-  const sigColor = sigPulse > 0.5 ? "#22c55e" : "#ef4444";
-  const sigPositions = [
-    { sx: cx - hw - 8, sy: cy - hw - 8 },
-    { sx: cx + hw + 8, sy: cy - hw - 8 },
-    { sx: cx - hw - 8, sy: cy + hw + 8 },
-    { sx: cx + hw + 8, sy: cy + hw + 8 },
-  ];
-  for (const { sx, sy } of sigPositions) {
-    // pole
-    ctx.fillStyle = "#444";
-    ctx.fillRect(sx - 2, sy - 2, 4, 14);
-    // light
-    ctx.beginPath();
-    ctx.arc(sx, sy - 4, 5, 0, Math.PI * 2);
-    ctx.fillStyle = sigColor;
-    ctx.fill();
-    // glow
-    const g = ctx.createRadialGradient(sx, sy - 4, 0, sx, sy - 4, 12);
-    g.addColorStop(0, sigColor + "55");
-    g.addColorStop(1, sigColor + "00");
-    ctx.fillStyle = g;
-    ctx.beginPath(); ctx.arc(sx, sy - 4, 12, 0, Math.PI * 2); ctx.fill();
+  // Central intersection box
+  asphalt(ctx, cx - hw, cy - hw, hw * 2, hw * 2);
+
+  // Crosswalk markings (zebra stripes on all 4 arms)
+  ctx.fillStyle = "rgba(255, 255, 255, 0.22)";
+  for (let i = 0; i < 4; i++) {
+    // West approach
+    ctx.fillRect(cx - hw - 14, cy - hw + i * 26 + 6, 10, 16);
+    // East approach
+    ctx.fillRect(cx + hw + 4,  cy - hw + i * 26 + 6, 10, 16);
+    // North approach
+    ctx.fillRect(cx - hw + i * 26 + 6, cy - hw - 14, 16, 10);
+    // South approach
+    ctx.fillRect(cx - hw + i * 26 + 6, cy + hw + 4,  16, 10);
   }
 
-  // ── Accent glow ring ──────────────────────────────────────────────
-  const glowPulse = 0.3 + 0.2 * Math.sin(tick * 0.0015);
-  const glow = ctx.createRadialGradient(cx, cy, 0, cx, cy, hw * 1.8);
-  glow.addColorStop(0, accent + Math.round(glowPulse * 255).toString(16).padStart(2, "0"));
+  // Traffic lights at 4 corners
+  const sigPhase = Math.sin(tick * 0.002);
+  const ewGreen = sigPhase > 0;
+  const sigPositions = [
+    { sx: cx - hw - 10, sy: cy - hw - 10, green: ewGreen },
+    { sx: cx + hw + 10, sy: cy - hw - 10, green: !ewGreen },
+    { sx: cx - hw - 10, sy: cy + hw + 10, green: !ewGreen },
+    { sx: cx + hw + 10, sy: cy + hw + 10, green: ewGreen },
+  ];
+
+  for (const { sx, sy, green } of sigPositions) {
+    const col = green ? "#22c55e" : "#ef4444";
+    // Pole
+    ctx.fillStyle = "#334155";
+    ctx.fillRect(sx - 3, sy - 3, 6, 16);
+    // Signal lamp
+    ctx.beginPath();
+    ctx.arc(sx, sy - 5, 5, 0, Math.PI * 2);
+    ctx.fillStyle = col;
+    ctx.fill();
+    // Signal glow
+    const g = ctx.createRadialGradient(sx, sy - 5, 1, sx, sy - 5, 12);
+    g.addColorStop(0, col + "88");
+    g.addColorStop(1, col + "00");
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(sx, sy - 5, 12, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Intersection accent glow
+  const glow = ctx.createRadialGradient(cx, cy, 0, cx, cy, hw * 1.5);
+  glow.addColorStop(0, accent + "22");
   glow.addColorStop(1, accent + "00");
   ctx.fillStyle = glow;
-  ctx.beginPath(); ctx.arc(cx, cy, hw * 1.8, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath();
+  ctx.arc(cx, cy, hw * 1.5, 0, Math.PI * 2);
+  ctx.fill();
 
-  // ── Label ─────────────────────────────────────────────────────────
-  ctx.fillStyle = "rgba(0,0,0,0.6)";
-  ctx.beginPath(); ctx.roundRect(cx - 56, cy - hw - armL - 28, 112, 22, 5); ctx.fill();
-  ctx.fillStyle = "#fff";
-  ctx.font = "bold 11px 'Geist', sans-serif";
+  // Name Badge
+  const badgeY = chargerSide === "north" ? cy + hw + 60 : cy - hw - 60;
+  ctx.fillStyle = "rgba(15, 23, 42, 0.85)";
+  ctx.beginPath();
+  ctx.roundRect(cx - 65, badgeY - 14, 130, 28, 6);
+  ctx.fill();
+  ctx.strokeStyle = accent + "66";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "bold 11px sans-serif";
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillText(label, cx, cy - hw - armL - 17);
+  ctx.fillText(label, cx, badgeY);
 }
 
-function drawEVChargers(
+function drawEVChargingHub(
   ctx: CanvasRenderingContext2D,
-  chargers: { x: number; y: number }[],
+  chargers: { x: number; y: number; label: string }[],
+  hubTitle: string,
+  hubY: number,
+  centerX: number,
+  side: "north" | "south",
   tick: number
 ) {
+  // Hub background pad
+  const padW = 200;
+  const padH = 80;
+  const padX = centerX - padW / 2;
+  const padY = hubY - padH / 2;
+
+  ctx.fillStyle = "rgba(6, 78, 59, 0.35)";
+  ctx.beginPath();
+  ctx.roundRect(padX - 4, padY - 4, padW + 8, padH + 8, 12);
+  ctx.fill();
+  ctx.strokeStyle = "rgba(52, 211, 153, 0.5)";
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  // Title header
+  ctx.fillStyle = "rgba(15, 23, 42, 0.9)";
+  const headerY = side === "north" ? padY - 16 : padY + padH + 4;
+  ctx.beginPath();
+  ctx.roundRect(centerX - 80, headerY, 160, 22, 5);
+  ctx.fill();
+  ctx.strokeStyle = "rgba(52, 211, 153, 0.6)";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  ctx.fillStyle = "#34d399";
+  ctx.font = "bold 11px monospace";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(`⚡ ${hubTitle}`, centerX, headerY + 11);
+
+  // Render individual charging bays
   for (const c of chargers) {
-    const pulse = 0.5 + 0.5 * Math.sin(tick * 0.003 + c.x * 0.08);
+    const pulse = 0.5 + 0.5 * Math.sin(tick * 0.003 + c.x * 0.05);
 
-    // Pad
-    ctx.fillStyle = `rgba(52,211,153,${0.12 + pulse * 0.1})`;
-    ctx.beginPath(); ctx.roundRect(c.x - 22, c.y - 14, 44, 28, 5); ctx.fill();
+    // Bay parking box
+    ctx.fillStyle = "rgba(16, 185, 129, 0.15)";
+    ctx.beginPath();
+    ctx.roundRect(c.x - 22, c.y - 18, 44, 36, 6);
+    ctx.fill();
+    ctx.strokeStyle = "rgba(52, 211, 153, 0.4)";
+    ctx.lineWidth = 1;
+    ctx.stroke();
 
-    // Post
-    ctx.fillStyle = "#1e3a2e";
-    ctx.beginPath(); ctx.roundRect(c.x - 9, c.y - 20, 18, 40, 4); ctx.fill();
+    // Charging station pillar
+    ctx.fillStyle = "#064e3b";
+    ctx.beginPath();
+    ctx.roundRect(c.x - 8, c.y - 14, 16, 28, 3);
+    ctx.fill();
 
-    // Screen glow
-    ctx.fillStyle = `hsl(${150 + pulse * 30}, 80%, ${55 + pulse * 15}%)`;
-    ctx.beginPath(); ctx.roundRect(c.x - 6, c.y - 14, 12, 16, 2); ctx.fill();
+    // Screen
+    ctx.fillStyle = `hsl(${140 + pulse * 25}, 90%, 55%)`;
+    ctx.beginPath();
+    ctx.roundRect(c.x - 5, c.y - 10, 10, 12, 2);
+    ctx.fill();
 
-    // Lightning icon
-    ctx.fillStyle = "#fff";
-    ctx.font = "bold 12px sans-serif";
+    // Lightning bolt
+    ctx.fillStyle = "#ffffff";
+    ctx.font = "bold 11px sans-serif";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText("⚡", c.x, c.y);
+    ctx.fillText("⚡", c.x, c.y + 4);
 
-    // Halo
-    const g = ctx.createRadialGradient(c.x, c.y, 2, c.x, c.y, 26);
-    g.addColorStop(0, `rgba(52,211,153,${0.45 * pulse})`);
-    g.addColorStop(1, "rgba(52,211,153,0)");
+    // Glow halo
+    const g = ctx.createRadialGradient(c.x, c.y, 2, c.x, c.y, 28);
+    g.addColorStop(0, `rgba(52, 211, 153, ${0.45 * pulse})`);
+    g.addColorStop(1, "rgba(52, 211, 153, 0)");
     ctx.fillStyle = g;
-    ctx.beginPath(); ctx.arc(c.x, c.y, 26, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath();
+    ctx.arc(c.x, c.y, 28, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Label
+    ctx.fillStyle = "#94a3b8";
+    ctx.font = "9px monospace";
+    ctx.fillText(c.label, c.x, c.y + 24);
   }
 }
+
+// ── Car drawing ───────────────────────────────────────────────────────────────
 
 function drawCar(
   ctx: CanvasRenderingContext2D,
@@ -330,87 +431,141 @@ function drawCar(
 ) {
   ctx.save();
   ctx.translate(car.x, car.y);
-  ctx.rotate(car.rotation);
 
-  // Shadow on road
-  ctx.fillStyle = "rgba(0,0,0,0.35)";
+  // car.rotation is the angle of motion (0 = East, PI = West, PI/2 = South, -PI/2 = North).
+  // car_sprite.png is oriented facing UP (-Y direction).
+  // Adding Math.PI / 2 rotates the sprite so its front points in the direction of motion.
+  ctx.rotate(car.rotation + Math.PI / 2);
+
+  // Car ground shadow
+  ctx.save();
+  ctx.fillStyle = "rgba(0, 0, 0, 0.4)";
   ctx.beginPath();
-  ctx.ellipse(3, 4, CAR_W * 0.6, CAR_H * 0.4, 0, 0, Math.PI * 2);
+  ctx.ellipse(3, 4, 11, 18, 0, 0, Math.PI * 2);
   ctx.fill();
+  ctx.restore();
 
-  if (carImg) {
-    // Remove white background via multiply blend:
-    // draw car first normally, then multiply with car colour
+  if (carImg && carImg.complete && carImg.naturalWidth > 0) {
+    // 1. Draw base transparent PNG car
+    ctx.drawImage(
+      carImg,
+      -CAR_DRAW_SIZE / 2,
+      -CAR_DRAW_SIZE / 2,
+      CAR_DRAW_SIZE,
+      CAR_DRAW_SIZE
+    );
+
+    // 2. Tint with car's distinct color using source-atop
     ctx.save();
-    ctx.globalCompositeOperation = "multiply";
-    ctx.drawImage(carImg, -CAR_W / 2, -CAR_H / 2, CAR_W, CAR_H);
-    ctx.restore();
-
-    // Colour tint overlay using screen blend
-    ctx.save();
-    ctx.globalCompositeOperation = "screen";
-    ctx.fillStyle = car.color + "66";
-    ctx.fillRect(-CAR_W / 2, -CAR_H / 2, CAR_W, CAR_H);
-    ctx.restore();
-
-    // Draw car normally (on top to show detail)
-    ctx.drawImage(carImg, -CAR_W / 2, -CAR_H / 2, CAR_W, CAR_H);
-  } else {
-    // Fallback canvas car shape
+    ctx.globalCompositeOperation = "source-atop";
     ctx.fillStyle = car.color;
-    ctx.beginPath(); ctx.roundRect(-CAR_W / 2, -CAR_H / 2, CAR_W, CAR_H, 5); ctx.fill();
-    ctx.fillStyle = "rgba(140,220,255,0.5)";
-    ctx.beginPath(); ctx.roundRect(-CAR_W / 2 + 2, -CAR_H / 2 + 3, CAR_W - 4, 9, 2); ctx.fill();
-    ctx.fillStyle = "#fff8aa";
+    ctx.globalAlpha = 0.35;
+    ctx.fillRect(
+      -CAR_DRAW_SIZE / 2,
+      -CAR_DRAW_SIZE / 2,
+      CAR_DRAW_SIZE,
+      CAR_DRAW_SIZE
+    );
+    ctx.restore();
+
+    // 3. Re-draw subtle highlights to preserve window reflection & headlight detail
+    ctx.save();
+    ctx.globalAlpha = 0.35;
+    ctx.drawImage(
+      carImg,
+      -CAR_DRAW_SIZE / 2,
+      -CAR_DRAW_SIZE / 2,
+      CAR_DRAW_SIZE,
+      CAR_DRAW_SIZE
+    );
+    ctx.restore();
+  } else {
+    // High-fidelity fallback vector car
+    ctx.fillStyle = car.color;
     ctx.beginPath();
-    ctx.arc(-CAR_W / 2 + 3, -CAR_H / 2 + 2, 2.5, 0, Math.PI * 2);
-    ctx.arc(CAR_W / 2 - 3,  -CAR_H / 2 + 2, 2.5, 0, Math.PI * 2);
+    ctx.roundRect(-10, -18, 20, 36, 5);
     ctx.fill();
-    // Tail lights
+
+    // Windshield
+    ctx.fillStyle = "rgba(186, 230, 253, 0.8)";
+    ctx.beginPath();
+    ctx.roundRect(-8, -14, 16, 10, 2);
+    ctx.fill();
+
+    // Headlights (Front is top: y = -18)
+    ctx.fillStyle = "#fef08a";
+    ctx.beginPath();
+    ctx.arc(-7, -17, 2, 0, Math.PI * 2);
+    ctx.arc(7, -17, 2, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Tail lights (Rear is bottom: y = 18)
     ctx.fillStyle = "#ef4444";
     ctx.beginPath();
-    ctx.arc(-CAR_W / 2 + 3, CAR_H / 2 - 3, 2.5, 0, Math.PI * 2);
-    ctx.arc(CAR_W / 2 - 3,  CAR_H / 2 - 3, 2.5, 0, Math.PI * 2);
+    ctx.arc(-7, 17, 2, 0, Math.PI * 2);
+    ctx.arc(7, 17, 2, 0, Math.PI * 2);
     ctx.fill();
   }
 
-  // Battery strip
-  const bW = CAR_W - 4, bH = 3, bY = CAR_H / 2 + 4;
-  ctx.fillStyle = "rgba(0,0,0,0.55)";
-  ctx.beginPath(); ctx.roundRect(-bW / 2, bY, bW, bH, 1); ctx.fill();
-  ctx.fillStyle = car.batteryLevel < 0.2 ? "#ef4444" : car.batteryLevel < 0.5 ? "#facc15" : "#34d399";
-  ctx.beginPath(); ctx.roundRect(-bW / 2, bY, bW * car.batteryLevel, bH, 1); ctx.fill();
+  // Battery indicator strip below car rear
+  const bW = 16;
+  const bH = 3;
+  const bY = 20;
+  ctx.fillStyle = "rgba(0, 0, 0, 0.7)";
+  ctx.beginPath();
+  ctx.roundRect(-bW / 2, bY, bW, bH, 1);
+  ctx.fill();
 
-  // Charging pulse
+  const batteryColor =
+    car.batteryLevel < 0.25
+      ? "#ef4444"
+      : car.batteryLevel < 0.5
+      ? "#facc15"
+      : "#34d399";
+  ctx.fillStyle = batteryColor;
+  ctx.beginPath();
+  ctx.roundRect(-bW / 2, bY, bW * Math.max(0.05, car.batteryLevel), bH, 1);
+  ctx.fill();
+
+  // Charging indicator pulse
   if (car.status === "charging") {
     const p = 0.5 + 0.5 * Math.sin(tick * 0.012);
-    ctx.fillStyle = `rgba(52,211,153,${p})`;
-    ctx.font = "bold 11px sans-serif";
+    ctx.fillStyle = `rgba(52, 211, 153, ${p})`;
+    ctx.font = "bold 13px sans-serif";
     ctx.textAlign = "center";
     ctx.textBaseline = "bottom";
-    ctx.fillText("⚡", 0, -CAR_H / 2 - 3);
+    ctx.fillText("⚡", 0, -22);
   }
 
   ctx.restore();
 }
 
+// ── HUD & Legend ──────────────────────────────────────────────────────────────
+
 function drawHUD(ctx: CanvasRenderingContext2D, cars: SimCar[], tick: number) {
-  ctx.fillStyle = "rgba(8,12,28,0.84)";
-  ctx.beginPath(); ctx.roundRect(14, 14, 210, 128, 10); ctx.fill();
-  ctx.strokeStyle = "rgba(56,189,248,0.35)";
-  ctx.lineWidth = 1; ctx.stroke();
+  ctx.fillStyle = "rgba(15, 23, 42, 0.88)";
+  ctx.beginPath();
+  ctx.roundRect(14, 14, 230, 160, 10);
+  ctx.fill();
+  ctx.strokeStyle = "rgba(56, 189, 248, 0.4)";
+  ctx.lineWidth = 1;
+  ctx.stroke();
 
   ctx.fillStyle = "#38bdf8";
   ctx.font = "bold 12px monospace";
-  ctx.textAlign = "left"; ctx.textBaseline = "top";
-  ctx.fillText("OptiQ  EV Simulation", 26, 24);
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
+  ctx.fillText("OptiQ  EV Traffic Sim", 26, 24);
 
   const rows = [
-    `Active vehicles : ${cars.length}`,
-    `Charging        : ${cars.filter(c => c.status === "charging").length}`,
-    `A  ──►  B       : ${cars.filter(c => c.direction === "A_to_B").length}`,
-    `B  ──►  A       : ${cars.filter(c => c.direction === "B_to_A").length}`,
+    `Active vehicles  : ${cars.length}`,
+    `EVs Charging     : ${cars.filter((c) => c.status === "charging").length}`,
+    `West ──► East    : ${cars.filter((c) => c.direction === "A_to_B").length}`,
+    `East ──► West    : ${cars.filter((c) => c.direction === "B_to_A").length}`,
+    `North ──► South  : ${cars.filter((c) => c.direction === "N_to_S").length}`,
+    `South ──► North  : ${cars.filter((c) => c.direction === "S_to_N").length}`,
   ];
+
   ctx.fillStyle = "#94a3b8";
   ctx.font = "10px monospace";
   rows.forEach((r, i) => ctx.fillText(r, 26, 44 + i * 16));
@@ -420,124 +575,191 @@ function drawHUD(ctx: CanvasRenderingContext2D, cars: SimCar[], tick: number) {
   const ss = String(s % 60).padStart(2, "0");
   ctx.fillStyle = "#e2e8f0";
   ctx.font = "bold 10px monospace";
-  ctx.fillText(`Sim time : ${mm}:${ss}`, 26, 114);
+  ctx.fillText(`Sim timer : ${mm}:${ss}`, 26, 148);
 }
 
 function drawLegend(ctx: CanvasRenderingContext2D) {
-  const lx = CANVAS_WIDTH - 168, ly = 14;
-  ctx.fillStyle = "rgba(8,12,28,0.84)";
-  ctx.beginPath(); ctx.roundRect(lx, ly, 154, 96, 10); ctx.fill();
-  ctx.strokeStyle = "rgba(167,139,250,0.35)";
-  ctx.lineWidth = 1; ctx.stroke();
+  const lx = CANVAS_WIDTH - 176;
+  const ly = 14;
+
+  ctx.fillStyle = "rgba(15, 23, 42, 0.88)";
+  ctx.beginPath();
+  ctx.roundRect(lx, ly, 162, 110, 10);
+  ctx.fill();
+  ctx.strokeStyle = "rgba(167, 139, 250, 0.4)";
+  ctx.lineWidth = 1;
+  ctx.stroke();
 
   ctx.fillStyle = "#a78bfa";
-  ctx.font = "bold 10px monospace"; ctx.textAlign = "left"; ctx.textBaseline = "top";
-  ctx.fillText("Legend", lx + 12, ly + 10);
+  ctx.font = "bold 10px monospace";
+  ctx.textAlign = "left";
+  ctx.textBaseline = "top";
+  ctx.fillText("Status & Nodes", lx + 12, ly + 10);
 
   const items = [
     { col: "#34d399", txt: "Charging ⚡" },
-    { col: "#38bdf8", txt: "En route  →" },
-    { col: "#facc15", txt: "Low battery" },
-    { col: "#ef4444", txt: "Critical  🔴" },
+    { col: "#38bdf8", txt: "En Route  ──►" },
+    { col: "#facc15", txt: "Low Battery" },
+    { col: "#ef4444", txt: "Critical Bat 🔴" },
   ];
   items.forEach(({ col, txt }, i) => {
     ctx.fillStyle = col;
-    ctx.beginPath(); ctx.arc(lx + 20, ly + 30 + i * 18, 5, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = "#cbd5e1"; ctx.font = "9px sans-serif";
-    ctx.fillText(txt, lx + 32, ly + 25 + i * 18);
+    ctx.beginPath();
+    ctx.arc(lx + 20, ly + 32 + i * 18, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#cbd5e1";
+    ctx.font = "9px sans-serif";
+    ctx.fillText(txt, lx + 32, ly + 27 + i * 18);
   });
 }
 
 function drawDebugGraph(ctx: CanvasRenderingContext2D) {
-  ROAD_EDGES.forEach(e => {
-    const a = ROAD_NODES.find(n => n.id === e.from)!;
-    const b = ROAD_NODES.find(n => n.id === e.to)!;
-    ctx.strokeStyle = e.roadType === "highway" ? "rgba(251,191,36,0.5)" : "rgba(100,120,255,0.4)";
-    ctx.lineWidth = 1.5;
-    ctx.setLineDash([4, 4]);
-    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+  // Edges
+  ROAD_EDGES.forEach((e) => {
+    const a = ROAD_NODES.find((n) => n.id === e.from);
+    const b = ROAD_NODES.find((n) => n.id === e.to);
+    if (!a || !b) return;
+
+    ctx.strokeStyle =
+      e.roadType === "highway"
+        ? "rgba(251, 191, 36, 0.7)"
+        : e.roadType === "internal"
+        ? "rgba(52, 211, 153, 0.7)"
+        : "rgba(96, 165, 250, 0.7)";
+    ctx.lineWidth = 2;
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.stroke();
     ctx.setLineDash([]);
   });
+
+  // Nodes
   const typeColor: Record<string, string> = {
-    town_square: "#38bdf8", road_intersection: "#f59e0b", tollbooth: "#ef4444",
-    charging_station: "#34d399", road_waypoint: "#8b5cf6", spawn: "#fb923c",
+    road_intersection: "#f59e0b",
+    charging_station: "#34d399",
+    road_waypoint: "#8b5cf6",
+    spawn: "#fb923c",
   };
-  ROAD_NODES.forEach(n => {
-    ctx.fillStyle = typeColor[n.type] ?? "#fff";
-    ctx.beginPath(); ctx.arc(n.x, n.y, 6, 0, Math.PI * 2); ctx.fill();
-    ctx.strokeStyle = "#000"; ctx.lineWidth = 1; ctx.stroke();
+
+  ROAD_NODES.forEach((n) => {
+    ctx.fillStyle = typeColor[n.type] ?? "#ffffff";
+    ctx.beginPath();
+    ctx.arc(n.x, n.y, 5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = "#000000";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
     if (n.label) {
-      ctx.fillStyle = "#ffffffcc"; ctx.font = "7px sans-serif";
-      ctx.textAlign = "center"; ctx.textBaseline = "bottom";
-      ctx.fillText(n.id, n.x, n.y - 8);
+      ctx.fillStyle = "rgba(255, 255, 255, 0.85)";
+      ctx.font = "bold 8px monospace";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "bottom";
+      ctx.fillText(n.id, n.x, n.y - 7);
     }
   });
 }
 
-// ── Main component ─────────────────────────────────────────────────────────────
+// ── Main SimMap Component ──────────────────────────────────────────────────────
 
 export default function SimMap({ showGraph = false }: { showGraph?: boolean }) {
-  const canvasRef      = useRef<HTMLCanvasElement>(null);
-  const carsRef        = useRef<SimCar[]>([]);
-  const tickRef        = useRef(0);
-  const lastTsRef      = useRef<number | null>(null);
-  const spawnTimerRef  = useRef(0);
-  const carImgRef      = useRef<HTMLImageElement | null>(null);
-  const rafRef         = useRef<number | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const carsRef = useRef<SimCar[]>([]);
+  const tickRef = useRef(0);
+  const lastTsRef = useRef<number | null>(null);
+  const spawnTimerRef = useRef(0);
+  const carImgRef = useRef<HTMLImageElement | null>(null);
+  const rafRef = useRef<number | null>(null);
   const [showDebug, setShowDebug] = useState(showGraph);
 
-  // Preload car sprite
+  // Preload transparent PNG car sprite
   useEffect(() => {
     const img = new Image();
-    img.src = "/car_sprite.jpg";
-    img.onload = () => { carImgRef.current = img; };
+    img.src = "/car_sprite.png";
+    img.onload = () => {
+      carImgRef.current = img;
+    };
   }, []);
 
-  const render = useCallback((ts: number) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
+  const render = useCallback(
+    (ts: number) => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
 
-    const dt = Math.min(lastTsRef.current ? ts - lastTsRef.current : 16, 100);
-    lastTsRef.current = ts;
-    tickRef.current += dt;
-    const tick = tickRef.current;
+      const dt = Math.min(lastTsRef.current ? ts - lastTsRef.current : 16, 100);
+      lastTsRef.current = ts;
+      tickRef.current += dt;
+      const tick = tickRef.current;
 
-    // Spawn
-    spawnTimerRef.current += dt;
-    if (spawnTimerRef.current > SPAWN_INTERVAL_MS && carsRef.current.length < MAX_CARS) {
-      spawnTimerRef.current = 0;
-      carsRef.current.push(createCar(Math.random() < 0.5 ? "A_to_B" : "B_to_A"));
-    }
+      // Spawn cars across all 4 corridors (Highway Eastbound, Westbound, & Cross-road North/South)
+      spawnTimerRef.current += dt;
+      if (spawnTimerRef.current > SPAWN_INTERVAL_MS && carsRef.current.length < MAX_CARS) {
+        spawnTimerRef.current = 0;
+        const directions: CarDirection[] = ["A_to_B", "B_to_A", "N_to_S", "S_to_N"];
+        // 40% Eastbound, 40% Westbound, 10% Northbound, 10% Southbound
+        const rand = Math.random();
+        const dir: CarDirection =
+          rand < 0.4
+            ? "A_to_B"
+            : rand < 0.8
+            ? "B_to_A"
+            : rand < 0.9
+            ? "N_to_S"
+            : "S_to_N";
+        carsRef.current.push(createCar(dir));
+      }
 
-    // Simulate
-    carsRef.current = tickCars(carsRef.current, dt);
+      // Simulation step
+      carsRef.current = tickCars(carsRef.current, dt);
 
-    // ── Render ──────────────────────────────────────────────────────────
-    ctx.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+      // Clear Canvas
+      ctx.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
 
-    drawTerrain(ctx);
-    drawMainHighway(ctx);                // east-west highway between intersections
-    drawVerticalDivider(ctx);            // vertical cross-road at centre
-    drawFourWayIntersection(ctx, INT_A_X, INT_A_Y, "Intersection A", "#38bdf8", tick);
-    drawFourWayIntersection(ctx, INT_B_X, INT_B_Y, "Intersection B", "#a78bfa", tick);
-    drawEVChargers(ctx, CHARGER_A, tick);
-    drawEVChargers(ctx, CHARGER_B, tick);
+      // 1. Terrain
+      drawTerrain(ctx);
 
-    if (showDebug) drawDebugGraph(ctx);
+      // 2. Roads
+      drawMainHighway(ctx);
+      drawVerticalCrossRoad(ctx);
 
-    for (const car of carsRef.current) drawCar(ctx, car, carImgRef.current, tick);
+      // 3. 4-Way Intersections
+      // Intersection A: Hub is on North side
+      drawFourWayIntersection(ctx, INT_A_X, HWY_Y, "Intersection A", "#38bdf8", tick, "north");
+      // Intersection B: Hub is on South side (flipped)
+      drawFourWayIntersection(ctx, INT_B_X, HWY_Y, "Intersection B", "#a78bfa", tick, "south");
 
-    drawHUD(ctx, carsRef.current, tick);
-    drawLegend(ctx);
+      // 4. EV Fast-Charging Hubs (opposite sides)
+      drawEVChargingHub(ctx, CHARGER_A, "Station A (North)", 120, INT_A_X, "north", tick);
+      drawEVChargingHub(ctx, CHARGER_B, "Station B (South)", 580, INT_B_X, "south", tick);
 
-    rafRef.current = requestAnimationFrame(render);
-  }, [showDebug]);
+      // 5. Optional Graph Overlays
+      if (showDebug) {
+        drawDebugGraph(ctx);
+      }
+
+      // 6. Cars
+      for (const car of carsRef.current) {
+        drawCar(ctx, car, carImgRef.current, tick);
+      }
+
+      // 7. Heads Up Display & Legend
+      drawHUD(ctx, carsRef.current, tick);
+      drawLegend(ctx);
+
+      rafRef.current = requestAnimationFrame(render);
+    },
+    [showDebug]
+  );
 
   useEffect(() => {
     rafRef.current = requestAnimationFrame(render);
-    return () => { if (rafRef.current) cancelAnimationFrame(rafRef.current); };
+    return () => {
+      if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    };
   }, [render]);
 
   return (
@@ -547,16 +769,16 @@ export default function SimMap({ showGraph = false }: { showGraph?: boolean }) {
         id="optiq-sim-canvas"
         width={CANVAS_WIDTH}
         height={CANVAS_HEIGHT}
-        className="rounded-xl shadow-2xl border border-slate-700"
+        className="rounded-xl shadow-2xl border border-slate-700 w-full h-auto max-w-[1400px]"
         style={{ imageRendering: "crisp-edges" }}
       />
       <button
-        onClick={() => setShowDebug(v => !v)}
+        onClick={() => setShowDebug((v) => !v)}
         className="absolute bottom-3 right-3 px-3 py-1.5 rounded-lg text-xs font-mono
-                   bg-slate-800/80 text-slate-300 border border-slate-600
-                   hover:bg-slate-700 transition-colors backdrop-blur-sm"
+                   bg-slate-800/85 text-slate-300 border border-slate-600
+                   hover:bg-slate-700 transition-colors backdrop-blur-sm shadow-md"
       >
-        {showDebug ? "Hide" : "Show"} Graph
+        {showDebug ? "Hide Graph" : "Show Graph"}
       </button>
     </div>
   );
