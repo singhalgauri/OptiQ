@@ -120,7 +120,7 @@ class ScenarioGenerator:
             stations_config.append({
                 "station_id": f"CS_{s+1:02d}",
                 "location_km": s * station_spacing_km,
-                "num_bays": self.rng.choice([3, 4, 5]),
+                "num_bays": 3,
                 "p_max": self.rng.choice([120.0, 150.0, 200.0]),
                 "broadcast_range": 5.0,
             })

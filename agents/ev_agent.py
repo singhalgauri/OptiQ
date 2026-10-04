@@ -266,9 +266,16 @@ class EVAgent:
         # movement (a no-show driver stops driving once they hold a reservation)
         moving = self.status in ("en_route", "waiting", "reserved") and not (
             self.status == "reserved" and self.will_no_show)
-        if moving:
+        if moving and self.distance_to_station > 0.0:
+            dist_step = min(self.distance_to_station, self.speed * time_step_hours)
             self.distance_to_station = max(
-                0.0, self.distance_to_station - self.speed * time_step_hours)
+                0.0, self.distance_to_station - dist_step)
+            # Deplete reserves whilst travelling:
+            # Typical EV energy consumption ~0.20 kWh per km
+            energy_consumed_kwh = dist_step * 0.20
+            battery_drop = energy_consumed_kwh / max(10.0, self.battery_capacity_kwh)
+            self.battery_level = max(0.02, round(self.battery_level - battery_drop, 4))
+
 
         self.update_state()
 
